@@ -1,0 +1,366 @@
+# 1 Executive Summary
+
+**Problem:** Manual creation and publishing of social media marketing reels for the UPSC Flashcards app is time-consuming, expensive, and unscalable.
+**Why it exists:** The company needs to drive app installs and demonstrate app value through consistent organic reach, but human editors cannot produce the volume of videos required daily.
+**Business Motivation:** Automate the top-of-funnel marketing pipeline to acquire users at a near-zero marginal cost.
+**Expected Impact:** Daily automated posts across Instagram, YouTube Shorts, and Facebook Reels, leading to increased organic impressions and a steady stream of user acquisition.
+**Desired Outcome:** A fully autonomous system that queries the existing UPSC flashcard database, programmatically renders high-quality 9:16 vertical videos (Question -> Pause -> Answer -> CTA), and publishes them via social media APIs without human intervention.
+
+---
+
+# 2 Problem Breakdown
+
+**1. Data Extraction & Formatting**
+
+* **Inputs:** Raw UPSC questions, answers, and metadata (difficulty, subject) from the database.
+* **Outputs:** Structured JSON containing selected Q&A pairs and generated hashtags.
+* **Constraints:** Must avoid selecting the same question twice (deduplication).
+
+**2. Video Generation (The "Antigravity" Python Engine)**
+
+* **Inputs:** Structured JSON, background assets, font files, background audio.
+* **Outputs:** Rendered `.mp4` file (1080x1920).
+* **Constraints:** Text must dynamically wrap without bleeding off-screen. Rendering must not consume excessive RAM.
+
+**3. Automated Publishing**
+
+* **Inputs:** Rendered `.mp4` file, captions, hashtags.
+* **Outputs:** Successful API 200 OK from Instagram, YouTube, Facebook.
+* **Constraints:** Strict adherence to API rate limits, OAuth token refresh cycles, and video format specifications.
+
+---
+
+# 3 Functional Requirements
+
+* **System must** fetch 1-3 random, unused UPSC flashcards daily from the primary database.
+* **System must** generate an optimized video script (caption + hashtags).
+* **System must** render a vertical video featuring a Question slide, a 3-second pause, an Answer slide, and a Call-To-Action (CTA) slide.
+* **System must** overlay an audio track and optionally a Text-to-Speech (TTS) voiceover.
+* **System must** authenticate with Instagram Graph API, Facebook Graph API, and YouTube Data API v3.
+* **System must** schedule and push the video to all three platforms simultaneously.
+* **System must** mark the flashcard as "used" in the database to prevent duplicate reels.
+
+---
+
+# 4 Non Functional Requirements
+
+* **Performance:** Video rendering should complete in under 60 seconds per 15-second reel.
+* **Scalability:** Must support adding new platforms (e.g., TikTok) with minimal code changes.
+* **Reliability:** Auto-retry mechanism with exponential backoff for failed API uploads.
+* **Security:** OAuth tokens and API secrets must be encrypted and stored in a secure vault (e.g., AWS Secrets Manager).
+* **Maintainability:** Decoupled architecture where the renderer and publisher are independent modules.
+* **Cost:** Utilize open-source video rendering (FFmpeg/Pillow) to avoid third-party video API costs.
+
+---
+
+# 5 System Architecture
+
+* **Trigger:** CloudWatch Event / Cron Job triggers the pipeline at scheduled times.
+* **Backend:** Python-based Orchestrator (FastAPI/Celery) running the "Antigravity" logic.
+* **Database:** PostgreSQL (for Flashcards and Publish Logs).
+* **Storage:** AWS S3 (for storing intermediate assets and final `.mp4` files).
+* **Video Engine:** Python wrapper around FFmpeg, Pillow (PIL), and OpenCV for frame-by-frame rendering and audio stitching.
+* **Queue:** Redis + Celery for managing rendering and uploading tasks asynchronously.
+* **Third-party APIs:** Meta Graph API (IG/FB), Google Cloud API (YT Shorts).
+
+**Data Flow:**
+Cron -> Orchestrator -> Fetch DB -> Asset Generator (Text to Image) -> Video Renderer (Images + Audio -> Video) -> S3 Upload -> API Publisher -> Log Success -> Update DB.
+
+---
+
+# 6 Complete Workflow
+
+1. **Job Initiation:** Celery beat triggers `generate_daily_reel`.
+2. **Data Fetch:** Queries PostgreSQL for `SELECT * FROM flashcards WHERE is_used_for_reel = FALSE ORDER BY RANDOM() LIMIT 1`.
+3. **Asset Creation:** Passes text to the Image Module. Pillow generates 3 frames (Question frame, Answer frame, CTA frame) with dynamic text wrapping.
+4. **Audio Sync:** (Optional) TTS API generates voiceover. FFmpeg stitches the frames, sets durations (e.g., Q: 5s, A: 3s, CTA: 3s), and overlays background music.
+5. **Output Validation:** System checks if output `.mp4` is < 50MB and exactly 1080x1920.
+6. **Distribution:** Upload module calls YouTube API, Instagram API, and Facebook API concurrently.
+7. **Completion:** If status code 200 is received, marks card as used in DB and logs the published URLs.
+8. **Failure:** If rate-limited (e.g., 429), pushes task back to queue with a 15-minute delay.
+
+---
+
+# 7 Module Breakdown
+
+**1. Data Selector Module**
+
+* **Purpose:** Fetching and locking data.
+* **Inputs:** DB connection string.
+* **Outputs:** Flashcard object.
+
+**2. Canvas / Rendering Module**
+
+* **Purpose:** Creating the visual frames.
+* **Dependencies:** Pillow, OpenCV.
+* **Failure cases:** Text overflow if the UPSC question is extremely long (e.g., matching lists). Requires dynamic font-scaling.
+
+**3. Video Compositor Module**
+
+* **Purpose:** Stitching frames and audio.
+* **Dependencies:** FFmpeg (via `ffmpeg-python`).
+* **Possible optimizations:** Cache static assets (CTA frame, background templates).
+
+**4. Social Publisher Module**
+
+* **Purpose:** Handling OAuth and API uploads.
+* **Dependencies:** `google-api-python-client`, `requests`.
+* **Failure cases:** Expired OAuth tokens.
+
+---
+
+# 8 Data Model
+
+**Table: `Flashcard**`
+
+* `id` (UUID, Primary Key)
+* `question_text` (Text)
+* `answer_text` (Text)
+* `subject` (String, Index)
+* `is_used_for_reel` (Boolean, Default: False, Index)
+
+**Table: `ReelPublishLog**`
+
+* `id` (UUID)
+* `flashcard_id` (UUID, Foreign Key)
+* `platform` (Enum: INSTAGRAM, YOUTUBE, FACEBOOK)
+* `post_url` (String)
+* `status` (Enum: PENDING, SUCCESS, FAILED)
+* `error_log` (Text, Nullable)
+* `created_at` (Timestamp)
+
+---
+
+# 9 AI Components
+
+* **Prompt Engineering (Hashtags):** Use a lightweight LLM (e.g., GPT-4o-mini or Claude 3 Haiku) to dynamically generate localized and trending hashtags based on the specific UPSC subject (e.g., History vs. Polity).
+* **Text-to-Speech (TTS):** Integrate ElevenLabs or OpenAI TTS for high-retention audio.
+* **Fallback Strategy:** If the LLM API fails, fallback to a hardcoded list of `#UPSC #IAS #Flashcards` tags.
+
+---
+
+# 10 Algorithms
+
+* **Dynamic Text Wrapping Algorithm:**
+* Calculates the bounding box of text given a font size.
+* If bounding box width > max width, splits text by spaces to create new lines.
+* If total height > max height, iteratively reduces font size by 2px and recalculates.
+* *Time Complexity:* O(N) where N is the number of words.
+
+
+* **Exponential Backoff for API retries:** `wait_time = base_time * (2 ^ attempt_number)`. Chosen to prevent being permanently IP-banned by Meta/Google.
+
+---
+
+# 11 Tech Stack Recommendation
+
+* **Programming Language:** Python 3.11 (Native support for ML, Video processing, and APIs).
+* **Framework:** FastAPI (for any internal dashboards/webhooks) + Celery (for async tasks).
+* **Database:** PostgreSQL (Relational integrity for flashcards).
+* **Queue:** Redis (Fast, in-memory broker for Celery).
+* **Video Engine:** FFmpeg CLI + Pillow (Lighter and cheaper than heavy cloud rendering APIs).
+* **Deployment:** Dockerized containers deployed on AWS ECS or a basic EC2 instance, managed via GitHub Actions.
+
+---
+
+# 12 Folder Structure
+
+```
+├── app/
+│   ├── main.py                 # FastAPI entry point
+│   ├── config.py               # Environment variables
+│   ├── models/                 # SQLAlchemy DB models
+│   ├── services/
+│   │   ├── db_selector.py      # Flashcard querying
+│   │   ├── image_engine.py     # Pillow text-to-image logic
+│   │   ├── video_engine.py     # FFmpeg stitching logic
+│   │   ├── social_publisher.py # API upload logic
+│   │   └── llm_service.py      # Caption generation
+│   ├── assets/                 # Backgrounds, fonts, watermark
+│   └── worker.py               # Celery beat schedule & tasks
+├── requirements.txt
+├── Dockerfile
+└── docker-compose.yml
+
+```
+
+---
+
+# 13 API Design
+
+**Endpoint:** `POST /api/v1/reels/generate-and-post`
+
+* **Method:** POST
+* **Headers:** `Authorization: Bearer <Internal_Secret>`
+* **Request:** `{ "flashcard_id": "uuid" }` (Optional, defaults to random)
+* **Response (202 Accepted):** `{ "message": "Task queued", "task_id": "1234" }`
+
+**Endpoint:** `GET /api/v1/reels/status/{task_id}`
+
+* **Response (200 OK):** `{ "status": "COMPLETED", "urls": ["[ig.com/](https://ig.com/)...", "[yt.com/](https://yt.com/)..."] }`
+
+---
+
+# 14 Database Design
+
+* **Relations:** One-to-Many between `Flashcard` and `ReelPublishLog` (One flashcard can have multiple logs if posted to multiple platforms).
+* **Indexes:** B-Tree index on `is_used_for_reel` for O(1) random unused selection.
+
+---
+
+# 15 Execution Plan
+
+* **Milestone 1: Core Rendering (Days 1-3):** Build Pillow and FFmpeg scripts to successfully turn a hardcoded Question/Answer into a 9:16 mp4.
+* **Milestone 2: Database Integration (Days 4-5):** Connect rendering script to PostgreSQL to fetch live UPSC data.
+* **Milestone 3: Social Publishing (Days 6-8):** Implement Meta Graph API and YouTube Data API. Authenticate and test uploads on staging accounts.
+* **Milestone 4: Orchestration (Days 9-10):** Wrap everything in Celery, set up the cron job, Dockerize, and deploy.
+
+---
+
+# 16 Risks
+
+* **Technical Risk:** FFmpeg consuming too much CPU/RAM causing server crashes. *Mitigation: Limit Celery concurrency to 1 worker for video tasks.*
+* **API Risk:** Access tokens expire (Meta has 60-day long-lived tokens). *Mitigation: Build an automated token refresh script.*
+* **Data Risk:** Running out of unused flashcards. *Mitigation: Alert Slack 7 days before inventory hits zero, or implement recycle logic.*
+
+---
+
+# 17 Optimization Opportunities
+
+* **Pre-rendering:** The CTA (Call to Action) part of the video is always the same. Pre-render it once as `cta.mp4` and simply concatenate it to the dynamic Q&A part to save 30% of rendering time.
+* **Disk I/O Optimization:** Use `/dev/shm` (RAM disk) in Linux to store intermediate frame images instead of the physical SSD, speeding up FFmpeg input processing.
+
+---
+
+# 18 Edge Cases
+
+* **Long text:** UPSC questions are famously long. If text > 300 chars, drop the question and fetch a shorter one, or implement a scrolling text animation.
+* **API Rate Limits:** Stagger uploads (e.g., YT at 10:00 AM, IG at 10:15 AM) instead of concurrent pushing.
+* **Network Failure during Upload:** Celery must catch `ConnectionError` and retry the upload step *without* re-rendering the video (idempotency).
+
+---
+
+# 19 Testing Strategy
+
+* **Unit Tests:** Test the dynamic text wrapping function with various string lengths.
+* **Integration Tests:** Ensure the Database -> Rendering flow produces an actual file.
+* **Acceptance Tests:** Have a staging Instagram account where the CI/CD pipeline uploads a test video on every merge to the `main` branch.
+
+---
+
+# 20 Deployment Plan
+
+* **Environment Variables:** Store `IG_ACCESS_TOKEN`, `YT_CLIENT_SECRET`, `DB_URL` in AWS Systems Manager Parameter Store.
+* **Dockerization:** Build an image based on `python:3.11-slim`, utilizing `apt-get install -y ffmpeg libsm6 libxext6`.
+* **CI/CD:** GitHub Actions triggers on push. Lints code, runs unit tests, builds Docker image, and pushes to AWS ECR.
+
+---
+
+# 21 Manager Interview Preparation
+
+**Technical Questions (10)**
+
+1. **Q:** Why FFmpeg over an API service? **A:** Cost-efficiency at scale and complete control over rendering.
+2. **Q:** How do you handle long text? **A:** A custom PIL text-wrapping algorithm that dynamically reduces font size and calculates bounding boxes.
+3. **Q:** How is audio synced? **A:** FFmpeg's `-map` and `-shortest` flags to stitch audio tracks to the calculated duration of the image frames.
+4. **Q:** Why Celery? **A:** Video rendering is highly CPU-bound and blocking; it must run asynchronously to prevent locking the web thread.
+5. **Q:** How do you ensure no duplicate reels? **A:** A boolean flag `is_used_for_reel` indexed in PostgreSQL, locked via database transactions.
+6. **Q:** What Python library handles the images? **A:** Pillow (PIL).
+7. **Q:** How do you format for Reels/Shorts? **A:** 1080x1920 resolution (9:16 aspect ratio), 30fps.
+8. **Q:** How do you handle OAuth for YouTube? **A:** Using Google's OAuth2 flow, storing refresh tokens securely, and exchanging them for access tokens before upload.
+9. **Q:** What if the DB fetch returns null? **A:** The system logs an error, sends a Slack alert, and gracefully terminates the Celery task.
+10. **Q:** How is the CTA added? **A:** FFmpeg concatenation (`concat` demuxer) merges the generated Q&A video with a pre-rendered CTA video.
+
+**Architecture Questions (10)**
+
+1. **Q:** What is the system's entry point? **A:** A scheduled Cron job triggering a Celery worker.
+2. **Q:** Where are videos stored? **A:** Temporarily on local disk/RAM during render, then uploaded to AWS S3.
+3. **Q:** Monolith or Microservice? **A:** Starts as a monolithic worker; can split rendering and uploading into separate microservices if load increases.
+4. **Q:** How does the publisher communicate with the renderer? **A:** The renderer passes the S3 file path back to the orchestrator, which passes it to the publisher.
+5. **Q:** Why PostgreSQL? **A:** ACID compliance prevents race conditions when fetching "unused" questions concurrently.
+6. **Q:** What happens if the server restarts during render? **A:** Redis maintains the unacknowledged task, and Celery retries it upon reboot.
+7. **Q:** How is API throttling handled? **A:** A centralized rate-limiter or delayed Celery tasks.
+8. **Q:** Why decouple rendering from publishing? **A:** A network failure on upload shouldn't force a CPU-heavy re-render.
+9. **Q:** How are secrets managed? **A:** Injected at runtime via environment variables from a secure vault, never hardcoded.
+10. **Q:** How do you monitor this? **A:** Celery Flower for queue monitoring, DataDog/Sentry for error tracking.
+
+**Optimization Questions (10)**
+
+1. **Q:** How to optimize render speed? **A:** Pre-render all static assets and use RAM disks.
+2. **Q:** How to lower CPU usage? **A:** Limit frame rates to 30fps instead of 60fps.
+3. **Q:** How to optimize memory? **A:** Delete temp image frames immediately after FFmpeg consumes them.
+4. **Q:** How to speed up DB queries? **A:** Index the boolean filter column.
+5. **Q:** Can we batch upload? **A:** Yes, render a week's worth of reels on Sunday and use the API's scheduled publishing feature.
+6. **Q:** How to optimize FFmpeg? **A:** Use hardware acceleration flags (e.g., `h264_nvenc`) if running on GPU instances.
+7. **Q:** Optimizing PIL? **A:** Cache the font objects instead of loading the `.ttf` file per frame.
+8. **Q:** How to reduce S3 costs? **A:** Setup lifecycle policies to delete `.mp4` files 7 days after successful upload.
+9. **Q:** API optimization? **A:** Reuse HTTP connection pools (`requests.Session()`).
+10. **Q:** Code optimization? **A:** Use vectorization or fast math for any text boundary calculations if necessary.
+
+**Scalability Questions (10)**
+
+1. **Q:** How to scale to 100 reels a day? **A:** Scale horizontally by adding more Celery workers across multiple EC2 instances.
+2. **Q:** DB Bottlenecks? **A:** Unlikely for this load, but read replicas can be added.
+3. **Q:** Scaling to new platforms? **A:** Implement a Strategy Pattern interface for `SocialPublisher`.
+4. **Q:** Queue scaling? **A:** Redis handles high throughput effortlessly; swap to RabbitMQ if advanced routing is needed.
+5. **Q:** Handling internationalization? **A:** Abstract text rendering into locales and pass language codes to the TTS module.
+6. **Q:** Multi-tenant scaling? **A:** Add `tenant_id` to all DB tables to support multiple apps.
+7. **Q:** Storage scaling? **A:** S3 scales infinitely by default.
+8. **Q:** API Quotas? **A:** Request quota increases from Meta/Google, or distribute across multiple API keys.
+9. **Q:** Handling video variations? **A:** Pass a `template_id` to the renderer to dynamically swap backgrounds and fonts.
+10. **Q:** Managing worker nodes? **A:** Use Kubernetes (EKS) to auto-scale workers based on Celery queue length.
+
+**Debugging Questions (10)**
+
+1. **Q:** Video looks distorted? **A:** Check the aspect ratio and resolution flags in FFmpeg (must be exactly 1080x1920).
+2. **Q:** Text overflowing? **A:** Debug the PIL bounding box logic; verify the selected font supports the required characters.
+3. **Q:** Audio out of sync? **A:** Ensure audio sample rates match and use the `-shortest` flag in FFmpeg.
+4. **Q:** Meta API throws 400 Bad Request? **A:** Check media format requirements (codec must be H.264, audio AAC).
+5. **Q:** YouTube API throws 403? **A:** Verify OAuth scopes and quota limits.
+6. **Q:** Celery task stuck in Pending? **A:** Check if the Redis broker is reachable and workers are actively consuming.
+7. **Q:** Out of Memory (OOM) killer? **A:** Profile FFmpeg memory usage; ensure temp files are being garbage collected.
+8. **Q:** Same flashcard posted twice? **A:** Check DB transaction isolation levels (use `SELECT FOR UPDATE`).
+9. **Q:** Video renders locally but fails in Docker? **A:** Ensure `ffmpeg` is installed in the Dockerfile, not just the python wrapper.
+10. **Q:** Fonts look wrong in production? **A:** Ensure `.ttf` files are copied into the Docker container during the build stage.
+
+---
+
+# 22 Future Scope
+
+* **Version 2:** Integrate AI (OpenAI) to generate detailed, contextual explanations of the answer instead of just showing the text. Add AI Text-To-Speech to narrate the flashcard.
+* **Version 3:** Dynamic visual templates (different themes for History, Geography, Polity).
+* **Enterprise Scale:** Introduce a UI dashboard for the marketing team to approve generated videos before they are pushed to the publishing queue.
+
+---
+
+# 23 Final Engineering Blueprint
+
+**Flashcards Reel Automation Architecture - 1-Page Blueprint**
+
+**Goal:** Transform PostgreSQL flashcard entries into automated daily Instagram Reels and YouTube Shorts.
+**Stack:** Python, Celery, FFmpeg, Pillow, PostgreSQL, Meta Graph API, YT Data API.
+
+**Execution Flow:**
+
+1. **Trigger:** Celery Beat schedules task daily at 09:00 UTC.
+2. **Data Layer:** Worker runs `SELECT * FROM flashcards WHERE is_used = False LIMIT 1`. Updates row to `is_used = True`.
+3. **Render Layer:**
+* Text Engine (Pillow) generates `frame_q.png` and `frame_a.png` applying dynamic font scaling for text-wrapping.
+* Video Engine (FFmpeg) concatenates images, specifies duration per image, overlays background track `audio.mp3`, and appends `cta_pre_rendered.mp4`.
+* Result: `final_reel_temp.mp4` (1080x1920, H.264).
+
+
+4. **Publish Layer:**
+* Worker dispatches parallel sub-tasks to `publish_instagram()`, `publish_youtube()`.
+* Authenticates using vaulted OAuth tokens.
+* Posts video with standardized captions (`#UPSC #Flashcards`).
+
+
+5. **Observability:** Task status, URLs, and errors are logged into `ReelPublishLog` table. Failures trigger exponential backoff retries.
+
+**Key Engineering Directives:**
+
+* Treat video rendering as a blocking, heavy task: isolate it in dedicated Celery workers.
+* Treat uploads as idempotent operations: never re-render a video just because the upload failed.
+* Ensure all API credentials are injected strictly via Environment Variables.
+* Clean up `/tmp/` artifacts immediately post-render to avoid Docker volume bloat.
